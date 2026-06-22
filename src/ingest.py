@@ -114,6 +114,23 @@ def detect_sections(text):
         start_idx = (abstract_idx + 1) if abstract_idx is not None else 0
         sections['introduction'] = "\n".join(lines[start_idx:methods_idx]).strip()
         
+    # Split abstract and introduction if keywords block is found in abstract
+    if sections['abstract']:
+        # Look for keywords line
+        kw_match = re.search(r'^(.*(?:key\s*words|keywords)[:\s].*)$', sections['abstract'], re.IGNORECASE | re.MULTILINE)
+        if kw_match:
+            kw_line = kw_match.group(1)
+            parts = sections['abstract'].split(kw_line, 1)
+            new_abstract = (parts[0] + "\n" + kw_line).strip()
+            rest = parts[1].strip() if len(parts) > 1 else ""
+            
+            sections['abstract'] = new_abstract
+            if rest:
+                # If introduction is empty or was populated by fallback (which would contain the abstract)
+                # we replace/update it
+                if not sections['introduction'] or sections['introduction'].startswith(parts[0].strip()):
+                    sections['introduction'] = rest
+        
     return sections
 
 def parse_pdf(pdf_path):
