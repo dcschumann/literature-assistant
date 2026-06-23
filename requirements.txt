@@ -3,3 +3,4 @@ requests
 pymupdf
 torch
 sentence-transformers
+google-genai
