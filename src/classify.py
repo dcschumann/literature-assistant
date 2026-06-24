@@ -1,9 +1,9 @@
 """
-classify.py — Evidence stance classifier using Google Gemini API.
+classify.py - Evidence stance classifier using Google Gemini API.
 
 Takes a thesis finding, retrieves the top-k grouped paper excerpts via search.py,
 then asks Gemini to classify each paper's stance as "supports", "contradicts", or
-"unclear" — using only the provided excerpts, never inventing details.
+"unclear" - using only the provided excerpts, never inventing details.
 
 Usage:
     python src/classify.py "Your thesis finding here" [--top-papers N] [--top-sentences N] [--rebuild]
@@ -21,7 +21,7 @@ import argparse
 import textwrap
 from typing import Literal
 
-# Force UTF-8 on stdout so ANSI text works on Windows without emoji issues.
+# Force UTF-8 on stdout so text works on Windows without encoding issues.
 if hasattr(sys.stdout, 'reconfigure'):
     sys.stdout.reconfigure(encoding='utf-8', errors='replace')
 if hasattr(sys.stderr, 'reconfigure'):
@@ -59,15 +59,15 @@ import pydantic
 sys.path.insert(0, os.path.dirname(__file__))
 from search import search_papers
 
-# ── Configuration ──────────────────────────────────────────────────────────────
-GEMINI_MODEL = "gemini-2.5-flash"
+# -- Configuration --------------------------------------------------------------
+DEFAULT_MODEL = "gemini-2.5-flash"
 REQUEST_DELAY_SECONDS = 2          # polite delay between free-tier requests
 OUTPUT_DIR = os.path.join("data")
 OUTPUT_JSON = os.path.join(OUTPUT_DIR, "classification_results.json")
 
 # Retry settings for transient API errors (503, timeout, etc.)
 RETRY_MAX_ATTEMPTS = 3             # total attempts (1 original + 2 retries)
-RETRY_BACKOFF_BASE = 2             # seconds — doubles each retry: 2s, 4s, 8s
+RETRY_BACKOFF_BASE = 2             # seconds - doubles each retry: 2s, 4s, 8s
 
 STANCE_COLORS = {
     "supports":    "\033[92m",   # bright green
@@ -80,12 +80,23 @@ BOLD  = "\033[1m"
 DIM   = "\033[2m"
 
 
-# ── Pydantic schema for structured response ────────────────────────────────────
+# -- Pydantic schema for structured response -------------------------------------
 class PaperClassification(pydantic.BaseModel):
     stance: Literal["supports", "contradicts", "unclear"]
+    source_of_finding: str = pydantic.Field(
+        description="Who actually produced the finding used as evidence: either "
+                    "'this paper' (the authors measured/found it themselves), or "
+                    "the name of a different author if the excerpt is citing someone "
+                    "else's result secondhand (e.g. 'Weiser and Kaspari 2006', not "
+                    "the paper currently being classified). If unsure, say 'this paper'."
+    )
     justification: str = pydantic.Field(
         description="One or two sentences explaining why this stance was chosen, "
-                    "based strictly on the provided excerpts."
+                    "based strictly on the provided excerpts. If the evidence comes "
+                    "from a secondhand citation inside the excerpt, the justification "
+                    "must name the original author explicitly, e.g. 'Weiser and "
+                    "Kaspari (2006), as cited in this paper, found that...' rather "
+                    "than attributing the finding to the paper being classified."
     )
     exact_excerpt: str = pydantic.Field(
         description="The single most relevant sentence from the provided excerpts "
@@ -93,7 +104,7 @@ class PaperClassification(pydantic.BaseModel):
     )
 
 
-# ── Gemini helper ──────────────────────────────────────────────────────────────
+# -- Gemini helper ----------------------------------------------------------------
 def build_prompt(finding: str, excerpts: list[dict]) -> str:
     """Build the classification prompt sent to Gemini."""
     excerpts_block = "\n".join(
@@ -115,18 +126,36 @@ def build_prompt(finding: str, excerpts: list[dict]) -> str:
 
         {excerpts_block}
 
+        ## Critical rule - source attribution
+        Some excerpts report a finding that the paper's authors made themselves.
+        Other excerpts merely CITE another author's finding, often using phrasing
+        like "consistent with X's (Year) finding that..." or "as shown by Y et al.
+        (Year)...". When an excerpt cites someone else's result, that result
+        belongs to the cited author - NOT to the paper you are currently
+        classifying. You must identify and report which case applies; do not
+        collapse a secondhand citation into a direct finding of this paper.
+
         ## Task
         Based SOLELY on the excerpts provided above, classify the paper's stance
         toward the thesis finding as one of:
-          - "supports"     — the excerpts provide evidence consistent with the finding
-          - "contradicts"  — the excerpts provide evidence that challenges the finding
-          - "unclear"      — the excerpts are ambiguous, off-topic, or insufficient
+          - "supports"     - the excerpts provide evidence consistent with the finding
+          - "contradicts"  - the excerpts provide evidence that challenges the finding
+          - "unclear"      - the excerpts are ambiguous, off-topic, or insufficient
 
         Return a JSON object with:
-          - stance         : one of "supports" | "contradicts" | "unclear"
-          - justification  : a brief explanation citing the reasoning (1–2 sentences)
-          - exact_excerpt  : the single most relevant sentence copied verbatim from
-                             one of the excerpts above (do not paraphrase or invent)
+          - stance             : one of "supports" | "contradicts" | "unclear"
+          - source_of_finding  : "this paper" if the authors measured/found it
+                                  themselves, or the cited author's name (e.g.
+                                  "Weiser and Kaspari 2006") if the excerpt is
+                                  citing someone else's result secondhand
+          - justification      : a brief explanation citing the reasoning (1-2
+                                  sentences). If source_of_finding is not "this
+                                  paper", the justification must explicitly name
+                                  the original author, e.g. "Weiser and Kaspari
+                                  (2006), as cited in this paper, found that..."
+          - exact_excerpt      : the single most relevant sentence copied verbatim
+                                  from one of the excerpts above (do not paraphrase
+                                  or invent)
     """).strip()
 
 
@@ -134,6 +163,7 @@ def classify_paper(
     client: genai.Client,
     finding: str,
     paper: dict,
+    model: str = DEFAULT_MODEL,
 ) -> dict:
     """
     Send one paper's excerpts to Gemini and return the classification result.
@@ -147,7 +177,7 @@ def classify_paper(
     for attempt in range(1, RETRY_MAX_ATTEMPTS + 1):
         try:
             response = client.models.generate_content(
-                model=GEMINI_MODEL,
+                model=model,
                 contents=prompt,
                 config=types.GenerateContentConfig(
                     response_mime_type="application/json",
@@ -158,20 +188,21 @@ def classify_paper(
             # Parse the structured JSON response
             classification = PaperClassification.model_validate_json(response.text)
             return {
-                "title":         paper["title"],
-                "filename":      paper.get("filename", ""),
-                "best_score":    paper["best_score"],
-                "excerpts_used": paper["excerpts"],
-                "stance":        classification.stance,
-                "justification": classification.justification,
-                "exact_excerpt": classification.exact_excerpt,
+                "title":             paper["title"],
+                "filename":          paper.get("filename", ""),
+                "best_score":        paper["best_score"],
+                "excerpts_used":     paper["excerpts"],
+                "stance":            classification.stance,
+                "source_of_finding": classification.source_of_finding,
+                "justification":     classification.justification,
+                "exact_excerpt":     classification.exact_excerpt,
             }
         except Exception as exc:
             last_exc = exc
             if attempt < RETRY_MAX_ATTEMPTS:
                 wait = RETRY_BACKOFF_BASE ** attempt  # 2s, 4s, 8s
                 print(f"          [retry {attempt}/{RETRY_MAX_ATTEMPTS - 1}] "
-                      f"Error: {exc} — retrying in {wait}s...")
+                      f"Error: {exc} - retrying in {wait}s...")
                 time.sleep(wait)
             else:
                 print(f"          [!] All {RETRY_MAX_ATTEMPTS} attempts failed.")
@@ -179,7 +210,7 @@ def classify_paper(
     raise last_exc
 
 
-# ── Human-readable console output ─────────────────────────────────────────────
+# -- Human-readable console output -------------------------------------------------
 def print_summary(finding: str, results: list[dict]) -> None:
     """Print a colour-coded, grouped summary to the console."""
     width = 80
@@ -200,7 +231,7 @@ def print_summary(finding: str, results: list[dict]) -> None:
         "supports":    "[+] SUPPORTS",
         "contradicts": "[-] CONTRADICTS",
         "unclear":     "[?] UNCLEAR",
-        "error":       "[X] ERROR  (API failure — not classified)",
+        "error":       "[X] ERROR  (API failure - not classified)",
     }
 
     # Print the three real stances first, errors last
@@ -209,7 +240,7 @@ def print_summary(finding: str, results: list[dict]) -> None:
         color = STANCE_COLORS[stance]
         label = stance_labels[stance]
         print(f"\n{color}{BOLD}{label}  ({len(papers)} paper(s)){RESET}")
-        print(f"{color}{'─' * (width - 4)}{RESET}")
+        print(f"{color}{'-' * (width - 4)}{RESET}")
 
         if not papers:
             print(f"  {DIM}(none){RESET}")
@@ -227,6 +258,9 @@ def print_summary(finding: str, results: list[dict]) -> None:
                 )
                 print(f"{color}{err_msg}{RESET}")
             else:
+                source = paper.get("source_of_finding", "this paper")
+                if source and source.lower() != "this paper":
+                    print(f"  {DIM}Original source of finding: {source} (cited within this paper){RESET}")
                 justification = textwrap.fill(
                     paper["justification"], width=width - 4,
                     initial_indent="  >> ", subsequent_indent="     "
@@ -246,7 +280,7 @@ def print_summary(finding: str, results: list[dict]) -> None:
     count_unk = len(groups["unclear"])
     count_err = len(groups["error"])
     summary = (
-        f"{BOLD}Total: {count_total} paper(s) — "
+        f"{BOLD}Total: {count_total} paper(s) - "
         f"{STANCE_COLORS['supports']}{count_ok} supporting{RESET}{BOLD}, "
         f"{STANCE_COLORS['contradicts']}{count_no} contradicting{RESET}{BOLD}, "
         f"{STANCE_COLORS['unclear']}{count_unk} unclear{RESET}"
@@ -261,7 +295,7 @@ def print_summary(finding: str, results: list[dict]) -> None:
     print()
 
 
-# ── Entry point ────────────────────────────────────────────────────────────────
+# -- Entry point --------------------------------------------------------------------
 def main():
     parser = argparse.ArgumentParser(
         description="Classify paper stances toward a thesis finding using Gemini."
@@ -286,9 +320,13 @@ def main():
         "--rebuild", action="store_true",
         help="Force rebuild of sentence embeddings cache"
     )
+    parser.add_argument(
+        "--model", default=DEFAULT_MODEL,
+        help=f"Gemini model to use (default: {DEFAULT_MODEL})"
+    )
     args = parser.parse_args()
 
-    # ── API key ────────────────────────────────────────────────────────────────
+    # -- API key ------------------------------------------------------------------
     # Accept both GEMINI_API_KEY and GOOGLE_API_KEY (the latter is the older
     # canonical name used by AI Studio and stored in this project's .env).
     api_key = os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY")
@@ -300,7 +338,7 @@ def main():
         )
         sys.exit(1)
 
-    # ── Search ────────────────────────────────────────────────────────────────
+    # -- Search ---------------------------------------------------------------------
     finding = args.finding
     print(f"\nSearching for papers relevant to:\n  \"{finding}\"\n")
 
@@ -315,48 +353,49 @@ def main():
         print("No papers found. Ensure data/parsed/ contains JSON files.")
         sys.exit(1)
 
-    print(f"Found {len(papers)} paper(s). Classifying with {GEMINI_MODEL}...\n")
+    print(f"Found {len(papers)} paper(s). Classifying with {args.model}...\n")
 
-    # ── Gemini client ──────────────────────────────────────────────────────────
+    # -- Gemini client ----------------------------------------------------------------
     client = genai.Client(api_key=api_key)
 
-    # ── Classify each paper ────────────────────────────────────────────────────
+    # -- Classify each paper -------------------------------------------------------------
     classification_results = []
     for i, paper in enumerate(papers, 1):
         print(f"[{i}/{len(papers)}] Classifying: {paper['title'][:70]}...")
         try:
-            result = classify_paper(client, finding, paper)
+            result = classify_paper(client, finding, paper, model=args.model)
             classification_results.append(result)
             color = STANCE_COLORS.get(result["stance"], "")
-            print(f"          → {color}{result['stance'].upper()}{RESET}")
+            print(f"          -> {color}{result['stance'].upper()}{RESET}")
         except Exception as e:
-            # All retries exhausted — record as ERROR, never as a real stance.
+            # All retries exhausted - record as ERROR, never as a real stance.
             classification_results.append({
-                "title":         paper["title"],
-                "filename":      paper.get("filename", ""),
-                "best_score":    paper["best_score"],
-                "excerpts_used": paper["excerpts"],
-                "stance":        "error",
-                "error":         str(e),
-                "justification": "",
-                "exact_excerpt": "",
+                "title":             paper["title"],
+                "filename":          paper.get("filename", ""),
+                "best_score":        paper["best_score"],
+                "excerpts_used":     paper["excerpts"],
+                "stance":            "error",
+                "error":             str(e),
+                "source_of_finding": "",
+                "justification":     "",
+                "exact_excerpt":     "",
             })
 
         if i < len(papers):
             time.sleep(REQUEST_DELAY_SECONDS)
 
-    # ── Save JSON ─────────────────────────────────────────────────────────────
+    # -- Save JSON ----------------------------------------------------------------------
     os.makedirs(OUTPUT_DIR, exist_ok=True)
     output_payload = {
         "finding": finding,
-        "model":   GEMINI_MODEL,
+        "model":   args.model,
         "results": classification_results,
     }
     with open(OUTPUT_JSON, "w", encoding="utf-8") as f:
         json.dump(output_payload, f, indent=2, ensure_ascii=False)
     print(f"\nResults saved to: {OUTPUT_JSON}")
 
-    # ── Human-readable summary ────────────────────────────────────────────────
+    # -- Human-readable summary ----------------------------------------------------------
     print_summary(finding, classification_results)
 
 
