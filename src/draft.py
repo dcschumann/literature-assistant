@@ -85,13 +85,22 @@ def _format_paper_block(paper: dict, index: int) -> str:
     """
     stance = paper.get("stance", "error")
     title  = paper.get("title", "Unknown title")
+    citation_hint = _title_to_citation_hint(title)
 
-    lines = [f"[Paper {index}]  Title: {title}"]
+    lines = [f"[Paper {index}]  Title: {title}", f"  Cite as: {citation_hint}"]
 
     if stance == "error":
         lines.append("  Classification: NOT CLASSIFIED (API error - use excerpts only if helpful)")
     else:
         lines.append(f"  Stance toward thesis: {stance.upper()}")
+        source = paper.get("source_of_finding", "this paper")
+        if source and source.lower() != "this paper":
+            lines.append(
+                f"  IMPORTANT - the key finding below was NOT made by this paper's "
+                f"authors. It is a citation of {source}, quoted within this paper. "
+                f"When referencing this evidence, attribute it to {source}, not to "
+                f"the authors of \"{title}\"."
+            )
         lines.append(f"  Justification: {paper.get('justification', '')}")
         exact = paper.get("exact_excerpt", "").strip()
         if exact:
@@ -171,9 +180,10 @@ def build_prompt(finding: str, papers: list[dict], style_sample: str | None) -> 
         words) that:
 
         1. Opens by stating the thesis finding and its significance.
-        2. Discusses the supporting evidence, citing each relevant paper in the
-           format: Author et al. (Year)  - derive Author from the paper title,
-           e.g. "Gibb et al. (2015)" from a title that contains "Gibb et al. - 2015".
+        2. Discusses the supporting evidence, citing each relevant paper using
+           the exact "Cite as: ..." string given for that paper above (e.g.
+           "Gibb et al. (2015)") - never use the raw filename-style title in
+           the paragraph itself.
         3. Explicitly acknowledges any contradicting evidence and explains the
            discrepancy or limitation - do NOT silently ignore contradictions.
         4. Notes any unclear or unclassified evidence where relevant, referring
@@ -186,6 +196,12 @@ def build_prompt(finding: str, papers: list[dict], style_sample: str | None) -> 
           year, journal, DOI, or any detail not present in the excerpts.
         - ONLY use information present in the excerpts provided.  Do not add
           biological background knowledge not in the excerpts.
+        - CRITICAL: do not add plausible-sounding biological details (e.g.
+          eye position, vision type, behavior, anatomy) for a paper unless
+          that exact detail appears verbatim or near-verbatim in that paper's
+          excerpts above. If a paper's excerpts only support one specific
+          claim, discuss only that claim - do not elaborate with additional
+          details that "sound right" but were not actually provided.
         - Attribute findings to their correct original source, even when a
           finding is quoted or cited secondhand within another paper's text.
         - Use formal academic English appropriate for a master's thesis.
@@ -202,7 +218,11 @@ def _title_to_citation_hint(title: str) -> str:
     """
     Best-effort extraction of a citation key from a filename-style title such as:
       "Gibb et al. - 2015 - Does morphology predict ..."
-    Returns a string like 'Gibb et al. (2015)' or the raw title if parsing fails.
+    Returns a string like 'Gibb et al. (2015)' if an Author-Year prefix is
+    found. If no such pattern is present (e.g. a title that starts directly
+    with descriptive text, not an author name), falls back to a short
+    truncated form of the title followed by "(n.d.)" so it stays readable in
+    prose instead of dumping the entire raw title.
     This is only injected into the prompt as a hint; Gemini does the final work.
     """
     import re
@@ -212,7 +232,13 @@ def _title_to_citation_hint(title: str) -> str:
         authors = match.group(1).strip()
         year    = match.group(2)
         return f"{authors} ({year})"
-    return title
+
+    # Fallback: no Author-Year prefix found. Truncate to first ~6 words.
+    words = title.strip().split()
+    short_title = " ".join(words[:6])
+    if len(words) > 6:
+        short_title += "..."
+    return f'"{short_title}" (n.d.)'
 
 
 # -- Main ------------------------------------------------------------------------
