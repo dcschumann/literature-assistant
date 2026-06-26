@@ -6,7 +6,7 @@ then asks Gemini to classify each paper's stance as "supports", "contradicts", o
 "unclear" - using only the provided excerpts, never inventing details.
 
 Usage:
-    python src/classify.py "Your thesis finding here" [--top-papers N] [--top-sentences N] [--rebuild]
+    python src/classify.py "Your thesis finding here" [--top-papers N] [--top-sentences N] [--sections ...] [--rebuild]
 
 Requirements:
     Set GEMINI_API_KEY or GOOGLE_API_KEY in your .env file or environment.
@@ -57,7 +57,7 @@ import pydantic
 
 # Add src/ to path so we can import search.py as a module
 sys.path.insert(0, os.path.dirname(__file__))
-from search import search_papers
+from search import search_papers, ALL_SECTIONS, DEFAULT_SECTIONS
 
 # -- Configuration --------------------------------------------------------------
 DEFAULT_MODEL = "gemini-2.5-flash"
@@ -211,13 +211,15 @@ def classify_paper(
 
 
 # -- Human-readable console output -------------------------------------------------
-def print_summary(finding: str, results: list[dict]) -> None:
+def print_summary(finding: str, results: list[dict], sections: list[str] | None = None) -> None:
     """Print a colour-coded, grouped summary to the console."""
     width = 80
     print()
     print("=" * width)
     print(f"{BOLD}EVIDENCE CLASSIFICATION SUMMARY{RESET}")
     print(f"{DIM}Finding: \"{finding}\"{RESET}")
+    effective_sections = sections if sections else DEFAULT_SECTIONS
+    print(f"{DIM}Searched sections: {effective_sections}{RESET}")
     print("=" * width)
 
     groups = {
@@ -317,6 +319,15 @@ def main():
         help="Number of top sentences per paper to pass to Gemini (default: 3)"
     )
     parser.add_argument(
+        "--sections", nargs="+", choices=ALL_SECTIONS, default=None,
+        help=(
+            "Which paper sections to search before classifying. Choices: "
+            f"{ALL_SECTIONS}. Default (if not given): {DEFAULT_SECTIONS} -- "
+            "'methods' is NOT searched by default and must be requested "
+            "explicitly, e.g. --sections methods results"
+        )
+    )
+    parser.add_argument(
         "--rebuild", action="store_true",
         help="Force rebuild of sentence embeddings cache"
     )
@@ -342,12 +353,17 @@ def main():
     finding = args.finding
     print(f"\nSearching for papers relevant to:\n  \"{finding}\"\n")
 
-    papers = search_papers(
-        finding,
-        k=args.top_papers,
-        top_sentences=args.top_sentences,
-        force_rebuild=args.rebuild,
-    )
+    try:
+        papers = search_papers(
+            finding,
+            k=args.top_papers,
+            top_sentences=args.top_sentences,
+            sections=args.sections,
+            force_rebuild=args.rebuild,
+        )
+    except ValueError as e:
+        print(f"Error: {e}", file=sys.stderr)
+        sys.exit(1)
 
     if not papers:
         print("No papers found. Ensure data/parsed/ contains JSON files.")
@@ -386,9 +402,11 @@ def main():
 
     # -- Save JSON ----------------------------------------------------------------------
     os.makedirs(OUTPUT_DIR, exist_ok=True)
+    effective_sections = args.sections if args.sections else DEFAULT_SECTIONS
     output_payload = {
         "finding": finding,
         "model":   args.model,
+        "sections": effective_sections,
         "results": classification_results,
     }
     with open(OUTPUT_JSON, "w", encoding="utf-8") as f:
@@ -396,7 +414,7 @@ def main():
     print(f"\nResults saved to: {OUTPUT_JSON}")
 
     # -- Human-readable summary ----------------------------------------------------------
-    print_summary(finding, classification_results)
+    print_summary(finding, classification_results, sections=args.sections)
 
 
 if __name__ == "__main__":
