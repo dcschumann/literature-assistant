@@ -9,11 +9,19 @@ from sentence_transformers import SentenceTransformer, util
 PARSED_DIR = os.path.join("data", "parsed")
 CACHE_FILE = os.path.join("data", "embeddings_cache.pkl")
 MODEL_NAME = "all-MiniLM-L6-v2"
-TARGET_SECTIONS = ["abstract", "results", "discussion"]
+
+# All sections that *could* be searched. "methods" is intentionally excluded
+# from the default search set below -- it must be requested explicitly via
+# --sections, since methods text rarely contains findings relevant to a
+# thesis discussion and would mostly add noise to search results.
+ALL_SECTIONS = ["abstract", "methods", "results", "discussion"]
+DEFAULT_SECTIONS = ["abstract", "results", "discussion"]
+
 DEFAULT_WEIGHTS = {
     "results": 1.0,
     "discussion": 1.0,
-    "abstract": 0.8
+    "abstract": 0.8,
+    "methods": 0.6,
 }
 TOP_SENTENCES_PER_PAPER = 3
 
@@ -55,11 +63,15 @@ def split_into_sentences(text):
     return sentences
 
 
-def load_and_preprocess_papers():
+def load_and_preprocess_papers(target_sections=None):
     """
     Loads all JSON files from the parsed directory and extracts sentences
-    from the target sections.
+    from the given target sections (defaults to DEFAULT_SECTIONS if not
+    specified).
     """
+    if target_sections is None:
+        target_sections = DEFAULT_SECTIONS
+
     papers = []
     if not os.path.exists(PARSED_DIR):
         print(f"Warning: Directory '{PARSED_DIR}' not found. Please run ingest.py first.")
@@ -80,7 +92,7 @@ def load_and_preprocess_papers():
                         "sentences": []
                     }
 
-                    for section_name in TARGET_SECTIONS:
+                    for section_name in target_sections:
                         section_text = sections.get(section_name, "")
                         sentences = split_into_sentences(section_text)
                         for s in sentences:
@@ -96,18 +108,27 @@ def load_and_preprocess_papers():
     return papers
 
 
-def get_sentence_embeddings(papers, force_rebuild=False):
+def get_sentence_embeddings(papers, cache_key=None, force_rebuild=False):
     """
     Generates or loads embeddings for all sentences in the papers.
     Caches the results to disk for performance.
-    """
-    # Create data dir if not exists
-    os.makedirs(os.path.dirname(CACHE_FILE), exist_ok=True)
 
-    if not force_rebuild and os.path.exists(CACHE_FILE):
-        print(f"Loading embeddings from cache: {CACHE_FILE}")
+    cache_key is used to build a section-specific cache filename, so that
+    searching different section combinations doesn't silently reuse a stale
+    cache built from a different set of sections.
+    """
+    cache_file = CACHE_FILE
+    if cache_key:
+        base, ext = os.path.splitext(CACHE_FILE)
+        cache_file = f"{base}_{cache_key}{ext}"
+
+    # Create data dir if not exists
+    os.makedirs(os.path.dirname(cache_file), exist_ok=True)
+
+    if not force_rebuild and os.path.exists(cache_file):
+        print(f"Loading embeddings from cache: {cache_file}")
         try:
-            with open(CACHE_FILE, 'rb') as f:
+            with open(cache_file, 'rb') as f:
                 return pickle.load(f)
         except Exception as e:
             print(f"Error reading cache, rebuilding: {e}")
@@ -139,20 +160,43 @@ def get_sentence_embeddings(papers, force_rebuild=False):
     cache_data = (sentence_metadata, embeddings)
 
     try:
-        with open(CACHE_FILE, 'wb') as f:
+        with open(cache_file, 'wb') as f:
             pickle.dump(cache_data, f)
-        print(f"Saved embeddings to cache: {CACHE_FILE}")
+        print(f"Saved embeddings to cache: {cache_file}")
     except Exception as e:
         print(f"Failed to cache embeddings: {e}")
 
     return sentence_metadata, embeddings
 
 
-def search_papers(query, k=5, top_sentences=TOP_SENTENCES_PER_PAPER, weights=None, force_rebuild=False):
+def _normalize_sections(sections):
+    """
+    Validate and normalize a requested sections list. Returns DEFAULT_SECTIONS
+    if sections is None. Raises ValueError on unknown section names.
+    """
+    if sections is None:
+        return list(DEFAULT_SECTIONS)
+
+    normalized = [s.strip().lower() for s in sections]
+    unknown = [s for s in normalized if s not in ALL_SECTIONS]
+    if unknown:
+        raise ValueError(
+            f"Unknown section(s): {unknown}. Valid choices are: {ALL_SECTIONS}"
+        )
+    return normalized
+
+
+def search_papers(query, k=5, top_sentences=TOP_SENTENCES_PER_PAPER, weights=None,
+                   sections=None, force_rebuild=False):
     """
     Search across paper sections using semantic similarity, applying section-specific
     weights. Results are grouped by paper, with the top `top_sentences` sentences per
     paper returned. Papers are ranked by their best-matching sentence score.
+
+    sections: optional list restricting which sections are searched (choices:
+        "abstract", "methods", "results", "discussion"). Defaults to
+        DEFAULT_SECTIONS (abstract, results, discussion) if not given --
+        "methods" is excluded by default and must be requested explicitly.
 
     Returns a list of dicts (up to k papers), each containing:
         - title: str
@@ -163,12 +207,17 @@ def search_papers(query, k=5, top_sentences=TOP_SENTENCES_PER_PAPER, weights=Non
     if weights is None:
         weights = DEFAULT_WEIGHTS
 
-    papers = load_and_preprocess_papers()
+    target_sections = _normalize_sections(sections)
+    cache_key = "_".join(sorted(target_sections))
+
+    papers = load_and_preprocess_papers(target_sections=target_sections)
     if not papers:
         print("No papers loaded. Make sure JSON files are in data/parsed/.")
         return []
 
-    metadata, embeddings = get_sentence_embeddings(papers, force_rebuild=force_rebuild)
+    metadata, embeddings = get_sentence_embeddings(
+        papers, cache_key=cache_key, force_rebuild=force_rebuild
+    )
     if not metadata or len(embeddings) == 0:
         print("No sentence database available.")
         return []
@@ -222,7 +271,7 @@ def search_papers(query, k=5, top_sentences=TOP_SENTENCES_PER_PAPER, weights=Non
     return grouped_results[:k]
 
 
-def generate_html_output(query, results):
+def generate_html_output(query, results, sections=None):
     """
     Generates a beautifully styled HTML representation of the grouped search results.
     Each paper is rendered as a card with its top-3 excerpts listed inside.
@@ -230,8 +279,11 @@ def generate_html_output(query, results):
     sec_colors = {
         "discussion": {"bg": "#1e3a8a", "text": "#93c5fd", "border": "#2563eb"},
         "results":    {"bg": "#064e3b", "text": "#6ee7b7", "border": "#059669"},
-        "abstract":   {"bg": "#374151", "text": "#d1d5db", "border": "#4b5563"}
+        "abstract":   {"bg": "#374151", "text": "#d1d5db", "border": "#4b5563"},
+        "methods":    {"bg": "#5b21b6", "text": "#d8b4fe", "border": "#7c3aed"},
     }
+
+    sections_label = ", ".join(sections) if sections else ", ".join(DEFAULT_SECTIONS)
 
     html = []
     html.append("<div style='font-family: \"Segoe UI\", Roboto, Helvetica, Arial, sans-serif; "
@@ -240,10 +292,12 @@ def generate_html_output(query, results):
                 "border: 1px solid #27272a;'>")
     html.append("  <h2 style='margin-top: 0; font-size: 24px; font-weight: 700; color: #f4f4f5; "
                 "border-bottom: 2px solid #3f3f46; padding-bottom: 12px;'>Semantic Search Results — Grouped by Paper</h2>")
-    html.append(f"  <div style='margin-bottom: 20px; font-size: 14px; color: #a1a1aa;'>")
+    html.append(f"  <div style='margin-bottom: 8px; font-size: 14px; color: #a1a1aa;'>")
     html.append(f"    <span style='font-weight: 600; color: #3b82f6;'>Query:</span> "
                 f"<span style='font-style: italic;'>\"{query}\"</span>")
     html.append(f"  </div>")
+    html.append(f"  <div style='margin-bottom: 20px; font-size: 12px; color: #71717a;'>"
+                f"Searched sections: {sections_label}</div>")
 
     if not results:
         html.append("  <p style='color: #ef4444;'>No matching papers found.</p>")
@@ -304,6 +358,14 @@ def main():
                         help="Number of top papers to return")
     parser.add_argument("--top-sentences", type=int, default=TOP_SENTENCES_PER_PAPER,
                         help="Number of top sentences to return per paper")
+    parser.add_argument("--sections", nargs="+", choices=ALL_SECTIONS, default=None,
+                        help=(
+                            "Which paper sections to search. Choices: "
+                            f"{ALL_SECTIONS}. Default (if not given): "
+                            f"{DEFAULT_SECTIONS} -- 'methods' is NOT searched "
+                            "by default and must be requested explicitly, "
+                            "e.g. --sections methods results"
+                        ))
     parser.add_argument("--rebuild", action="store_true",
                         help="Force rebuild of sentence embeddings cache")
     parser.add_argument("--json", action="store_true",
@@ -316,16 +378,22 @@ def main():
     else:
         query = args.query
 
-    results = search_papers(query, k=args.k, top_sentences=args.top_sentences,
-                            force_rebuild=args.rebuild)
+    try:
+        results = search_papers(query, k=args.k, top_sentences=args.top_sentences,
+                                sections=args.sections, force_rebuild=args.rebuild)
+    except ValueError as e:
+        print(f"Error: {e}")
+        return
+
+    effective_sections = args.sections if args.sections else DEFAULT_SECTIONS
 
     if args.json:
-        output = {"query": query, "results": results}
+        output = {"query": query, "sections": effective_sections, "results": results}
         print(json.dumps(output, indent=2, ensure_ascii=False))
         return
 
     # Generate and save HTML report
-    html_output = generate_html_output(query, results)
+    html_output = generate_html_output(query, results, sections=effective_sections)
     output_path = os.path.join("data", "search_results.html")
     os.makedirs(os.path.dirname(output_path), exist_ok=True)
     with open(output_path, "w", encoding="utf-8") as f:
@@ -333,7 +401,8 @@ def main():
     print(f"\nHTML report saved to: {output_path}")
 
     # Console summary
-    print(f"\nTop {len(results)} papers for query:\n  \"{query}\"\n")
+    print(f"\nSearched sections: {effective_sections}")
+    print(f"Top {len(results)} papers for query:\n  \"{query}\"\n")
     for i, paper in enumerate(results, 1):
         print(f"{i}. {paper['title']}")
         print(f"   Best score: {paper['best_score']:.4f}")
